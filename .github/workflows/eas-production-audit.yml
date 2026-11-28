@@ -25,6 +25,9 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install dependencies needed to resolve Expo config
+        run: npm ci --no-audit --no-fund
+
       - name: Confirm rollback command options before any rollback
         run: npx --yes eas-cli@27.11.0 update:rollback --help
 
