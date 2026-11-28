@@ -1,64 +1,90 @@
-name: EAS production access audit (one-off, metadata-only)
+name: EAS production access audit (one-off)
 
 on:
-  pull_request:
+  push:
     branches:
-      - main
-    types: [opened, synchronize, reopened, edited]
+      - ops/eas-production-rollback
 
 permissions:
   contents: read
 
 jobs:
   audit:
-    if: github.event.pull_request.head.ref == 'ops/eas-production-rollback' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout trusted operations branch
+      - name: Checkout operations branch
         uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 22
 
-      - name: Install dependencies needed to resolve Expo config
+      - name: Install project dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Confirm rollback command options before any rollback
+      - name: Verify rollback command options
         run: npx --yes eas-cli@27.11.0 update:rollback --help
 
-      - name: Verify EAS account authentication
+      - name: Verify Expo account authentication
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${EXPO_TOKEN:-}" ]; then
-            echo "EXPO_TOKEN is not configured for this workflow."
-            exit 1
-          fi
-          npx --yes eas-cli@27.11.0 account:view
+        run: npx --yes eas-cli@27.11.0 account:view
 
-      - name: List Android updates on production branch
+      - name: List production Android updates (metadata only)
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"
+          npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json"
           node - "$RUNNER_TEMP/eas-updates.json" <<'NODE'
           const fs = require('node:fs');
           const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          console.log('EAS update:list root keys:', Object.keys(data).join(', '));
-          function shape(value, path = '
-      - name: Audit production EAS environment without printing values
+          console.log('Root keys:', Object.keys(data).join(', '));
+          function inspect(value, path = '$', depth = 0) {
+            if (depth > 5 || value == null) return;
+            if (Array.isArray(value)) {
+              console.log(path + ' array length=' + value.length);
+              value.slice(0, 25).forEach((item, i) => inspect(item, path + '[' + i + ']', depth + 1));
+            } else if (typeof value === 'object') {
+              console.log(path + ' keys=' + Object.keys(value).join(','));
+              for (const [key, child] of Object.entries(value)) inspect(child, path + '.' + key, depth + 1);
+            } else if (typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value)) {
+              console.log(path + ' uuid=' + value);
+            } else if (typeof value === 'number' || typeof value === 'boolean') {
+              console.log(path + ' value=' + String(value));
+            }
+          }
+          inspect(data);
+          NODE
+
+      - name: Inspect previously known production update group
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes eas-cli@27.11.0 update:view 3a8b3427-eb2e-477f-ab4e-192eae10359b --json > "$RUNNER_TEMP/current-update-group.json"
+          node - "$RUNNER_TEMP/current-update-group.json" <<'NODE'
+          const fs = require('node:fs');
+          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          function inspect(value) {
+            if (Array.isArray(value)) return value.forEach(inspect);
+            if (!value || typeof value !== 'object') return;
+            const allowed = ['id','groupId','createdAt','created','message','runtimeVersion','platform','branchName'];
+            const safe = {};
+            for (const key of allowed) if (value[key] !== undefined && value[key] !== null) safe[key] = value[key];
+            if (value.branch && typeof value.branch === 'object' && value.branch.name) safe.branch = value.branch.name;
+            if (Object.keys(safe).length) console.log(JSON.stringify(safe));
+            for (const child of Object.values(value)) if (child && typeof child === 'object') inspect(child);
+          }
+          inspect(data);
+          NODE
+
+      - name: List production EAS environment variable names and validate required values without printing them
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         run: |
           set -euo pipefail
           npx --yes eas-cli@27.11.0 env:list --environment production --json > "$RUNNER_TEMP/eas-production-env.json"
@@ -77,7 +103,6 @@ jobs:
             if (!value || typeof value !== 'object') return;
             if (typeof value.name === 'string' && required.has(value.name)) {
               found.set(value.name, {
-                hasValue: typeof value.value === 'string' && value.value.length > 0,
                 value: typeof value.value === 'string' ? value.value : null,
                 visibility: value.visibility ?? null,
               });
@@ -91,91 +116,10 @@ jobs:
           for (const [name, test] of required) {
             const item = found.get(name);
             let result = 'MISSING';
-            if (item?.hasValue) result = test(item.value) ? 'MATCH' : 'MISMATCH';
+            if (item && item.value !== null && item.value !== '') result = test(item.value) ? 'MATCH' : 'MISMATCH';
             else if (item) result = 'PRESENT_VALUE_UNAVAILABLE';
             console.log(name + ': ' + result);
             if (result !== 'MATCH') failed = true;
           }
           process.exitCode = failed ? 2 : 0;
           NODE
-, depth = 0) {
-            if (depth > 4 || value === null || value === undefined) return;
-            if (Array.isArray(value)) {
-              console.log(path + ': array length ' + value.length);
-              value.slice(0, 25).forEach((item, i) => shape(item, path + '[' + i + ']', depth + 1));
-              return;
-            }
-            if (typeof value === 'object') {
-              console.log(path + ': object keys ' + Object.keys(value).join(', '));
-              for (const [key, child] of Object.entries(value)) shape(child, path + '.' + key, depth + 1);
-              return;
-            }
-            if (typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value)) {
-              console.log(path + ': UUID ' + value);
-            } else if (typeof value === 'number' || typeof value === 'boolean') {
-              console.log(path + ': ' + String(value));
-            }
-          }
-          shape(data);
-          NODE
-
-      - name: Inspect known production update group metadata
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx --yes eas-cli@27.11.0 update:view 3a8b3427-eb2e-477f-ab4e-192eae10359b --json > "$RUNNER_TEMP/current-update-group.json"
-          node - "$RUNNER_TEMP/current-update-group.json" <<'NODE'
-          const fs = require('node:fs');
-          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          const seen = new Set();
-          function visit(value) {
-            if (Array.isArray(value)) return value.forEach(visit);
-            if (!value || typeof value !== 'object') return;
-            const record = {
-              id: value.id ?? null,
-              groupId: value.groupId ?? value.group?.id ?? null,
-              createdAt: value.createdAt ?? value.created_at ?? null,
-              message: value.message ?? null,
-              runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
-              platform: value.platform ?? null,
-              branch: value.branch?.name ?? value.branchName ?? null,
-            };
-            if (Object.values(record).some(v => v !== null)) {
-              const key = JSON.stringify(record);
-              if (!seen.has(key)) {
-                seen.add(key);
-                console.log(key);
-              }
-            }
-            Object.values(value).forEach(child => {
-              if (child && typeof child === 'object') visit(child);
-            });
-          }
-          visit(data);
-          NODE
-
-      - name: Audit production EAS environment without printing values
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/check-eas-env.js" <<'NODE'
-          const checks = [
-            ['EXPO_PUBLIC_SUPABASE_URL', value => Boolean(value)],
-            ['EXPO_PUBLIC_SUPABASE_ANON_KEY', value => Boolean(value)],
-            ['EXPO_PUBLIC_APP_ENV', value => value === 'production'],
-            ['EXPO_PUBLIC_ADS_TEST_MODE', value => value === 'false'],
-          ];
-          let failed = false;
-          for (const [name, test] of checks) {
-            const value = process.env[name];
-            const status = value === undefined || value === '' ? 'MISSING' : (test(value) ? 'MATCH' : 'MISMATCH');
-            console.log(name + ': ' + status);
-            if (status !== 'MATCH') failed = true;
-          }
-          process.exitCode = failed ? 2 : 0;
-          NODE
-          npx --yes eas-cli@27.11.0 env:exec production "node $RUNNER_TEMP/check-eas-env.js" --non-interactive
