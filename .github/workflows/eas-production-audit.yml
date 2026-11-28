@@ -1,0 +1,99 @@
+name: EAS production access audit (one-off)
+
+on:
+  push:
+    branches:
+      - ops/eas-production-rollback
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Confirm rollback command options before any rollback
+        run: npx --yes eas-cli@27.11.0 update:rollback --help
+
+      - name: Check EAS authentication and list Android production updates
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPO_TOKEN:-}" ]; then
+            echo "EXPO_TOKEN is not configured for this workflow."
+            exit 1
+          fi
+          npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"
+          node - "$RUNNER_TEMP/eas-updates.json" <<'NODE'
+          const fs = require('node:fs');
+          const input = process.argv[2];
+          const data = JSON.parse(fs.readFileSync(input, 'utf8'));
+          console.log('EAS update:list returned keys:', Object.keys(data).join(', '));
+          const seen = new Set();
+          function visit(value, parents = []) {
+            if (Array.isArray(value)) {
+              for (const item of value) visit(item, parents);
+              return;
+            }
+            if (!value || typeof value !== 'object') return;
+            if (typeof value.id === 'string' && /^[0-9a-f-]{36}$/i.test(value.id)) {
+              const key = value.id + '|' + parents.length;
+              if (!seen.has(key)) {
+                seen.add(key);
+                const record = {
+                  id: value.id,
+                  groupId: value.groupId ?? value.group?.id ?? (typeof value.group === 'string' ? value.group : null),
+                  createdAt: value.createdAt ?? value.created_at ?? null,
+                  message: value.message ?? null,
+                  runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
+                  platform: value.platform ?? null,
+                  branch: value.branch?.name ?? value.branchName ?? null,
+                };
+                console.log(JSON.stringify(record));
+              }
+            }
+            for (const [key, child] of Object.entries(value)) {
+              if (child && typeof child === 'object') visit(child, parents.concat(key));
+            }
+          }
+          visit(data);
+          NODE
+
+      - name: Audit production EAS environment without printing values
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPO_TOKEN:-}" ]; then
+            echo "EXPO_TOKEN is not configured for this workflow."
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/check-eas-env.js" <<'NODE'
+          const checks = [
+            ['EXPO_PUBLIC_SUPABASE_URL', value => Boolean(value)],
+            ['EXPO_PUBLIC_SUPABASE_ANON_KEY', value => Boolean(value)],
+            ['EXPO_PUBLIC_APP_ENV', value => value === 'production'],
+            ['EXPO_PUBLIC_ADS_TEST_MODE', value => value === 'false'],
+          ];
+          let failed = false;
+          for (const [name, test] of checks) {
+            const value = process.env[name];
+            const status = value === undefined || value === '' ? 'MISSING' : (test(value) ? 'MATCH' : 'MISMATCH');
+            console.log(name + ': ' + status);
+            if (status !== 'MATCH') failed = true;
+          }
+          process.exitCode = failed ? 2 : 0;
+          NODE
+          npx --yes eas-cli@27.11.0 env:exec production "node $RUNNER_TEMP/check-eas-env.js" --non-interactive
