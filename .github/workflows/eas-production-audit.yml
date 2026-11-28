@@ -1,20 +1,24 @@
 name: EAS production access audit (one-off)
 
 on:
-  push:
+  pull_request:
     branches:
-      - ops/eas-production-rollback
+      - main
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
 
 jobs:
   audit:
+    if: github.event.pull_request.head.ref == 'ops/eas-production-rollback' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout repository
+      - name: Checkout trusted operations branch
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -37,8 +41,7 @@ jobs:
           npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"
           node - "$RUNNER_TEMP/eas-updates.json" <<'NODE'
           const fs = require('node:fs');
-          const input = process.argv[2];
-          const data = JSON.parse(fs.readFileSync(input, 'utf8'));
+          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
           console.log('EAS update:list returned keys:', Object.keys(data).join(', '));
           const seen = new Set();
           function visit(value, parents = []) {
@@ -48,18 +51,19 @@ jobs:
             }
             if (!value || typeof value !== 'object') return;
             if (typeof value.id === 'string' && /^[0-9a-f-]{36}$/i.test(value.id)) {
-              const key = value.id + '|' + parents.length;
+              const record = {
+                id: value.id,
+                groupId: value.groupId ?? value.group?.id ?? (typeof value.group === 'string' ? value.group : null),
+                createdAt: value.createdAt ?? value.created_at ?? null,
+                message: value.message ?? null,
+                runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
+                platform: value.platform ?? null,
+                branch: value.branch?.name ?? value.branchName ?? null,
+                parentPath: parents.join('.'),
+              };
+              const key = JSON.stringify(record);
               if (!seen.has(key)) {
                 seen.add(key);
-                const record = {
-                  id: value.id,
-                  groupId: value.groupId ?? value.group?.id ?? (typeof value.group === 'string' ? value.group : null),
-                  createdAt: value.createdAt ?? value.created_at ?? null,
-                  message: value.message ?? null,
-                  runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
-                  platform: value.platform ?? null,
-                  branch: value.branch?.name ?? value.branchName ?? null,
-                };
                 console.log(JSON.stringify(record));
               }
             }
