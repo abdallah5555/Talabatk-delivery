@@ -38,7 +38,20 @@ jobs:
             echo "EXPO_TOKEN is not configured for this workflow."
             exit 1
           fi
-          npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"
+          if ! npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"; then
+            if grep -Eqi '401|unauthorized|invalid token|not authenticated|authentication' "$RUNNER_TEMP/eas-updates.stderr"; then
+              echo "EAS_AUTHENTICATION_REJECTED"
+            elif grep -Eqi '403|forbidden|permission|not authorized' "$RUNNER_TEMP/eas-updates.stderr"; then
+              echo "EAS_PERMISSION_DENIED"
+            elif grep -Eqi 'project.*not found|unknown project|does not exist' "$RUNNER_TEMP/eas-updates.stderr"; then
+              echo "EAS_PROJECT_LOOKUP_FAILED"
+            elif grep -Eqi 'network|timeout|ECONN|ENOTFOUND' "$RUNNER_TEMP/eas-updates.stderr"; then
+              echo "EAS_NETWORK_ERROR"
+            else
+              echo "EAS_UPDATE_LIST_FAILED; CLI details withheld to protect credentials."
+            fi
+            exit 1
+          fi
           node - "$RUNNER_TEMP/eas-updates.json" <<'NODE'
           const fs = require('node:fs');
           const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
