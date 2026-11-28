@@ -1,4 +1,4 @@
-name: EAS production access audit (one-off)
+name: EAS production access audit and pre-launch rollback
 
 on:
   push:
@@ -8,10 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: talabatk-eas-production-rollback
+  cancel-in-progress: false
+
 jobs:
-  audit:
+  audit-and-rollback:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout operations branch
         uses: actions/checkout@v6
@@ -32,7 +36,7 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         run: npx --yes eas-cli@27.11.0 account:view
 
-      - name: Read Android production update history
+      - name: Verify latest and immediately previous Android production groups
         id: history
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
@@ -44,41 +48,37 @@ jobs:
           const fs = require('node:fs');
           const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
           const page = Array.isArray(data.currentPage) ? data.currentPage : [];
+          const branchName = row => typeof row.branch === 'string' ? row.branch : row.branch?.name ?? null;
           console.log('Production update groups returned:', page.length);
-          for (const [i, row] of page.slice(0, 5).entries()) {
-            const branch = typeof row.branch === 'string' ? row.branch : row.branch?.name ?? null;
-            const platforms = Array.isArray(row.platforms) ? row.platforms.map(p => {
-              if (typeof p === 'string') return p;
-              return {
-                platform: p.platform ?? null,
-                updateId: p.updateId ?? p.id ?? null,
-                createdAt: p.createdAt ?? null,
-              };
-            }) : [];
+          for (const [i, row] of page.slice(0, 3).entries()) {
             console.log(JSON.stringify({
               position: i + 1,
               groupId: row.group ?? null,
-              branch,
+              branch: branchName(row),
               runtimeVersion: row.runtimeVersion ?? null,
               message: row.message ?? null,
               isRollbackToEmbedded: row.isRollBackToEmbedded ?? null,
-              platforms,
             }));
           }
-          if (!page.length) throw new Error('No update groups found on production branch.');
           const latest = page[0];
-          if (latest.group !== '3a8b3427-eb2e-477f-ab4e-192eae10359b') {
-            throw new Error('Latest production group does not match the previously known OTA; stop before rollback.');
+          const previous = page[1];
+          if (!latest || latest.group !== '3a8b3427-eb2e-477f-ab4e-192eae10359b') {
+            throw new Error('Latest production group mismatch; no rollback performed.');
           }
-          if (!page[1]?.group) throw new Error('Previous production update group is unavailable; stop before rollback.');
-          fs.appendFileSync(process.argv[3], 'previous_group_id=' + page[1].group + '\n');
+          if (branchName(latest) !== 'production' || latest.runtimeVersion !== '0.1.9') {
+            throw new Error('Latest production group branch/runtime mismatch; no rollback performed.');
+          }
+          if (!previous || previous.group !== '75e23f09-5b96-4b00-989b-235a43049e44' ||
+              branchName(previous) !== 'production' || previous.runtimeVersion !== '0.1.9') {
+            throw new Error('Immediately previous production group mismatch; no rollback performed.');
+          }
+          fs.appendFileSync(process.argv[3], 'previous_group_id=' + previous.group + '\n');
           NODE
 
-      - name: Inspect current and previous production update groups
+      - name: Inspect both verified update groups
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           PREVIOUS_GROUP_ID: ${{ steps.history.outputs.previous_group_id }}
-        shell: bash
         run: |
           set -euo pipefail
           npx --yes eas-cli@27.11.0 update:view 3a8b3427-eb2e-477f-ab4e-192eae10359b --json > "$RUNNER_TEMP/current-group.json"
@@ -87,18 +87,14 @@ jobs:
           const fs = require('node:fs');
           for (const file of process.argv.slice(2)) {
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-            const seen = new Set();
             function visit(value) {
               if (Array.isArray(value)) return value.forEach(visit);
               if (!value || typeof value !== 'object') return;
               const safe = {};
-              for (const key of ['id','groupId','createdAt','created','message','runtimeVersion','platform']) {
+              for (const key of ['id','groupId','createdAt','message','runtimeVersion','platform']) {
                 if (value[key] !== undefined && value[key] !== null) safe[key] = value[key];
               }
-              if (Object.keys(safe).length) {
-                const encoded = JSON.stringify(safe);
-                if (!seen.has(encoded)) { seen.add(encoded); console.log(encoded); }
-              }
+              if (Object.keys(safe).length) console.log(JSON.stringify(safe));
               Object.values(value).forEach(child => {
                 if (child && typeof child === 'object') visit(child);
               });
@@ -107,7 +103,63 @@ jobs:
           }
           NODE
 
+      - name: Roll back Android production to the immediately previous verified group
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          PREVIOUS_GROUP_ID: ${{ steps.history.outputs.previous_group_id }}
+        run: |
+          set -euo pipefail
+          CURRENT_GROUP_ID="3a8b3427-eb2e-477f-ab4e-192eae10359b"
+          if [ "$PREVIOUS_GROUP_ID" != "75e23f09-5b96-4b00-989b-235a43049e44" ]; then
+            echo "Previous group guard failed; rollback not attempted."
+            exit 1
+          fi
+          npx --yes eas-cli@27.11.0 update:rollback "$CURRENT_GROUP_ID" --platform android --message "Pre-launch rollback to previous verified production Android update" --non-interactive --json > "$RUNNER_TEMP/rollback-result.json"
+          node - "$RUNNER_TEMP/rollback-result.json" <<'NODE'
+          const fs = require('node:fs');
+          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          function visit(value) {
+            if (Array.isArray(value)) return value.forEach(visit);
+            if (!value || typeof value !== 'object') return;
+            const safe = {};
+            for (const key of ['id','groupId','createdAt','message','runtimeVersion','platform']) {
+              if (value[key] !== undefined && value[key] !== null) safe[key] = value[key];
+            }
+            if (Object.keys(safe).length) console.log(JSON.stringify(safe));
+            Object.values(value).forEach(child => {
+              if (child && typeof child === 'object') visit(child);
+            });
+          }
+          visit(data);
+          NODE
+
+      - name: Verify production now serves the rollback group
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 3 --json > "$RUNNER_TEMP/post-rollback-list.json"
+          node - "$RUNNER_TEMP/post-rollback-list.json" <<'NODE'
+          const fs = require('node:fs');
+          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          const page = Array.isArray(data.currentPage) ? data.currentPage : [];
+          const latest = page[0];
+          const branch = latest && (typeof latest.branch === 'string' ? latest.branch : latest.branch?.name);
+          console.log('Post-rollback newest production group:', JSON.stringify({
+            groupId: latest?.group ?? null,
+            branch: branch ?? null,
+            runtimeVersion: latest?.runtimeVersion ?? null,
+            message: latest?.message ?? null,
+            isRollbackToEmbedded: latest?.isRollBackToEmbedded ?? null,
+          }));
+          if (!latest || branch !== 'production' || latest.runtimeVersion !== '0.1.9' ||
+              latest.group === '3a8b3427-eb2e-477f-ab4e-192eae10359b') {
+            throw new Error('Post-rollback verification failed; inspect EAS dashboard.');
+          }
+          NODE
+
       - name: Audit production EAS environment names (never print values)
+        continue-on-error: true
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         shell: bash
