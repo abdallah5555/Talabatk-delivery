@@ -28,7 +28,7 @@ jobs:
       - name: Confirm rollback command options before any rollback
         run: npx --yes eas-cli@27.11.0 update:rollback --help
 
-      - name: Check EAS authentication and list Android production updates
+      - name: Verify EAS account authentication
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         shell: bash
@@ -38,32 +38,17 @@ jobs:
             echo "EXPO_TOKEN is not configured for this workflow."
             exit 1
           fi
+          npx --yes eas-cli@27.11.0 account:view
+
+      - name: List Android updates on production branch
+        continue-on-error: true
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
           if ! npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"; then
-            if grep -Eqi '401|unauthorized|invalid token|not authenticated|authentication' "$RUNNER_TEMP/eas-updates.stderr"; then
-              echo "EAS_AUTHENTICATION_REJECTED"
-            elif grep -Eqi '403|forbidden|permission|not authorized' "$RUNNER_TEMP/eas-updates.stderr"; then
-              echo "EAS_PERMISSION_DENIED"
-            elif grep -Eqi 'project.*not found|unknown project|does not exist' "$RUNNER_TEMP/eas-updates.stderr"; then
-              echo "EAS_PROJECT_LOOKUP_FAILED"
-            elif grep -Eqi 'network|timeout|ECONN|ENOTFOUND' "$RUNNER_TEMP/eas-updates.stderr"; then
-              echo "EAS_NETWORK_ERROR"
-            else
-              echo "EAS_UPDATE_LIST_FAILED; sanitized CLI diagnostic follows:"
-              python - <<'PY'
-              import os, re
-              from pathlib import Path
-              p = Path(os.environ["RUNNER_TEMP"]) / "eas-updates.stderr"
-              s = p.read_text(errors="replace") if p.exists() else ""
-              token = os.environ.get("EXPO_TOKEN", "")
-              if token:
-                  s = s.replace(token, "[REDACTED_TOKEN]")
-              s = re.sub(r"eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[REDACTED_JWT]", s)
-              s = re.sub(r"(?i)(authorization|token)(\\s*[:=]\\s*)[^\\s,]+", r"\\1\\2[REDACTED]", s)
-              s = re.sub(r"\\b[A-Za-z0-9_-]{40,}\\b", "[REDACTED_LONG_VALUE]", s)
-              lines = [line for line in s.splitlines() if line.strip()]
-              print("\\n".join(lines[-15:]) if lines else "No diagnostic text returned.")
-              PY
-            fi
+            echo "EAS_UPDATE_LIST_FAILED. No rollback was attempted."
             exit 1
           fi
           node - "$RUNNER_TEMP/eas-updates.json" <<'NODE'
@@ -86,7 +71,6 @@ jobs:
                 runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
                 platform: value.platform ?? null,
                 branch: value.branch?.name ?? value.branchName ?? null,
-                parentPath: parents.join('.'),
               };
               const key = JSON.stringify(record);
               if (!seen.has(key)) {
@@ -107,10 +91,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${EXPO_TOKEN:-}" ]; then
-            echo "EXPO_TOKEN is not configured for this workflow."
-            exit 1
-          fi
           cat > "$RUNNER_TEMP/check-eas-env.js" <<'NODE'
           const checks = [
             ['EXPO_PUBLIC_SUPABASE_URL', value => Boolean(value)],
