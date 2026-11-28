@@ -48,7 +48,21 @@ jobs:
             elif grep -Eqi 'network|timeout|ECONN|ENOTFOUND' "$RUNNER_TEMP/eas-updates.stderr"; then
               echo "EAS_NETWORK_ERROR"
             else
-              echo "EAS_UPDATE_LIST_FAILED; CLI details withheld to protect credentials."
+              echo "EAS_UPDATE_LIST_FAILED; sanitized CLI diagnostic follows:"
+              python - <<'PY'
+              import os, re
+              from pathlib import Path
+              p = Path(os.environ["RUNNER_TEMP"]) / "eas-updates.stderr"
+              s = p.read_text(errors="replace") if p.exists() else ""
+              token = os.environ.get("EXPO_TOKEN", "")
+              if token:
+                  s = s.replace(token, "[REDACTED_TOKEN]")
+              s = re.sub(r"eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", "[REDACTED_JWT]", s)
+              s = re.sub(r"(?i)(authorization|token)(\\s*[:=]\\s*)[^\\s,]+", r"\\1\\2[REDACTED]", s)
+              s = re.sub(r"\\b[A-Za-z0-9_-]{40,}\\b", "[REDACTED_LONG_VALUE]", s)
+              lines = [line for line in s.splitlines() if line.strip()]
+              print("\\n".join(lines[-15:]) if lines else "No diagnostic text returned.")
+              PY
             fi
             exit 1
           fi
