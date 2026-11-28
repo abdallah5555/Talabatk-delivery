@@ -44,46 +44,114 @@ jobs:
           npx --yes eas-cli@27.11.0 account:view
 
       - name: List Android updates on production branch
-        continue-on-error: true
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          if ! npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"; then
-            echo "EAS_UPDATE_LIST_FAILED. No rollback was attempted."
-            exit 1
-          fi
+          npx --yes eas-cli@27.11.0 update:list --branch production --platform android --limit 25 --json > "$RUNNER_TEMP/eas-updates.json" 2> "$RUNNER_TEMP/eas-updates.stderr"
           node - "$RUNNER_TEMP/eas-updates.json" <<'NODE'
           const fs = require('node:fs');
           const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          console.log('EAS update:list returned keys:', Object.keys(data).join(', '));
-          const seen = new Set();
-          function visit(value, parents = []) {
+          console.log('EAS update:list root keys:', Object.keys(data).join(', '));
+          function shape(value, path = '
+      - name: Audit production EAS environment without printing values
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes eas-cli@27.11.0 env:list --environment production --json > "$RUNNER_TEMP/eas-production-env.json"
+          node - "$RUNNER_TEMP/eas-production-env.json" <<'NODE'
+          const fs = require('node:fs');
+          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          const required = new Map([
+            ['EXPO_PUBLIC_SUPABASE_URL', value => Boolean(value)],
+            ['EXPO_PUBLIC_SUPABASE_ANON_KEY', value => Boolean(value)],
+            ['EXPO_PUBLIC_APP_ENV', value => value === 'production'],
+            ['EXPO_PUBLIC_ADS_TEST_MODE', value => value === 'false'],
+          ]);
+          const found = new Map();
+          function visit(value) {
+            if (Array.isArray(value)) return value.forEach(visit);
+            if (!value || typeof value !== 'object') return;
+            if (typeof value.name === 'string' && required.has(value.name)) {
+              found.set(value.name, {
+                hasValue: typeof value.value === 'string' && value.value.length > 0,
+                value: typeof value.value === 'string' ? value.value : null,
+                visibility: value.visibility ?? null,
+              });
+            }
+            Object.values(value).forEach(child => {
+              if (child && typeof child === 'object') visit(child);
+            });
+          }
+          visit(data);
+          let failed = false;
+          for (const [name, test] of required) {
+            const item = found.get(name);
+            let result = 'MISSING';
+            if (item?.hasValue) result = test(item.value) ? 'MATCH' : 'MISMATCH';
+            else if (item) result = 'PRESENT_VALUE_UNAVAILABLE';
+            console.log(name + ': ' + result);
+            if (result !== 'MATCH') failed = true;
+          }
+          process.exitCode = failed ? 2 : 0;
+          NODE
+, depth = 0) {
+            if (depth > 4 || value === null || value === undefined) return;
             if (Array.isArray(value)) {
-              for (const item of value) visit(item, parents);
+              console.log(path + ': array length ' + value.length);
+              value.slice(0, 25).forEach((item, i) => shape(item, path + '[' + i + ']', depth + 1));
               return;
             }
+            if (typeof value === 'object') {
+              console.log(path + ': object keys ' + Object.keys(value).join(', '));
+              for (const [key, child] of Object.entries(value)) shape(child, path + '.' + key, depth + 1);
+              return;
+            }
+            if (typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value)) {
+              console.log(path + ': UUID ' + value);
+            } else if (typeof value === 'number' || typeof value === 'boolean') {
+              console.log(path + ': ' + String(value));
+            }
+          }
+          shape(data);
+          NODE
+
+      - name: Inspect known production update group metadata
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes eas-cli@27.11.0 update:view 3a8b3427-eb2e-477f-ab4e-192eae10359b --json > "$RUNNER_TEMP/current-update-group.json"
+          node - "$RUNNER_TEMP/current-update-group.json" <<'NODE'
+          const fs = require('node:fs');
+          const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          const seen = new Set();
+          function visit(value) {
+            if (Array.isArray(value)) return value.forEach(visit);
             if (!value || typeof value !== 'object') return;
-            if (typeof value.id === 'string' && /^[0-9a-f-]{36}$/i.test(value.id)) {
-              const record = {
-                id: value.id,
-                groupId: value.groupId ?? value.group?.id ?? (typeof value.group === 'string' ? value.group : null),
-                createdAt: value.createdAt ?? value.created_at ?? null,
-                message: value.message ?? null,
-                runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
-                platform: value.platform ?? null,
-                branch: value.branch?.name ?? value.branchName ?? null,
-              };
+            const record = {
+              id: value.id ?? null,
+              groupId: value.groupId ?? value.group?.id ?? null,
+              createdAt: value.createdAt ?? value.created_at ?? null,
+              message: value.message ?? null,
+              runtimeVersion: value.runtimeVersion ?? value.runtime_version ?? null,
+              platform: value.platform ?? null,
+              branch: value.branch?.name ?? value.branchName ?? null,
+            };
+            if (Object.values(record).some(v => v !== null)) {
               const key = JSON.stringify(record);
               if (!seen.has(key)) {
                 seen.add(key);
-                console.log(JSON.stringify(record));
+                console.log(key);
               }
             }
-            for (const [key, child] of Object.entries(value)) {
-              if (child && typeof child === 'object') visit(child, parents.concat(key));
-            }
+            Object.values(value).forEach(child => {
+              if (child && typeof child === 'object') visit(child);
+            });
           }
           visit(data);
           NODE
