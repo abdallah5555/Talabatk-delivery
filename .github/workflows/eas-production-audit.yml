@@ -1,4 +1,4 @@
-name: EAS production access audit (one-off)
+name: EAS production access audit (one-off, metadata-only)
 
 on:
   pull_request:
