@@ -7,10 +7,6 @@ on:
         description: Update message shown in Expo history
         required: true
         default: Production update
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [main]
 
 permissions:
   contents: read
@@ -21,7 +17,6 @@ concurrency:
 
 jobs:
   publish:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -29,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -39,7 +34,6 @@ jobs:
       - run: cp .env.example .env
 
       - name: Verify manually requested OTA before publishing
-        if: github.event_name == 'workflow_dispatch'
         run: |
           npm run doctor
           npm run lint
